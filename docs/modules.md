@@ -1484,6 +1484,12 @@ def execute_recovery(
 
 ### 9.16 engine/compaction.py
 
+On open and after flushing deletes, background maintenance also reclaims
+individual segments with at least 25% deleted rows. It checks cached primary
+keys and sequence numbers after size-tiered merges. Fully deleted segments
+have no replacement. Snapshot references can keep retired files on disk.
+Collection refreshes its segment cache before collecting tombstones.
+
 ```python
 class CompactionManager:
     """Size-Tiered Compaction Manager, executes independently per Partition."""
@@ -1960,6 +1966,9 @@ class Collection:
         Does not support deleting fields or modifying field types."""
 
     # --- Lifecycle ---
+
+    def compact(self) -> None:
+        """Flush and synchronously reclaim deleted rows regardless of ratio."""
 
     def flush(self) -> None:
         """Manually trigger flush (without waiting for MemTable to be full).

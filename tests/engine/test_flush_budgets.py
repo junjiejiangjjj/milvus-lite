@@ -178,7 +178,10 @@ def test_recovery_flushes_delete_only_wal(tmp_path, monkeypatch):
     col = Collection("c", str(tmp_path), schema)
     try:
         assert col._memtable.size() == 0
-        assert col._manifest.get_delta_files("_default")
+        # Opening an empty collection can immediately GC the recovered delta.
+        col._wait_for_bg()
+        assert col._manifest.current_seq == 9
+        assert not col._manifest.get_delta_files("_default")
         assert WAL.existing_size_bytes(str(tmp_path / "wal")) == 0
         assert col.get([0]) == []
         col.insert(_rows(0))  # Recovered delete sequence must not shadow new writes.

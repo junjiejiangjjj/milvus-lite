@@ -162,7 +162,10 @@ def test_delete_after_flush_hides_segment(col):
     assert col.get(["doc_0000"]) == []
 
 
-def test_delete_then_flush_persists_delta(col):
+def test_delete_then_flush_persists_delta(col, monkeypatch):
+    # Inspect flush output before automatic reclamation can remove it.
+    col._wait_for_bg()
+    monkeypatch.setattr(col, "_schedule_bg_maintenance", lambda: None)
     col.insert([_make_record(0)])
     col.flush()
     col.delete(["doc_0000"])
@@ -218,7 +221,7 @@ def test_cross_partition_delete_in_memtable(tmp_path, schema):
     col.close()
 
 
-def test_cross_partition_delete_after_flush(tmp_path, schema):
+def test_cross_partition_delete_after_flush(tmp_path, schema, monkeypatch):
     """Insert into p1 + p2, flush both, then cross-partition delete.
     After a second flush, both partitions should have a delta file with
     the tombstone."""
@@ -229,6 +232,8 @@ def test_cross_partition_delete_after_flush(tmp_path, schema):
     col.insert([{"id": "w", "vec": [0.5, 0.25, 0.125, 0.75], "title": "p2"}], partition_name="p2")
     col.flush()
 
+    col._wait_for_bg()
+    monkeypatch.setattr(col, "_schedule_bg_maintenance", lambda: None)
     col.delete(["z", "w"])  # cross-partition
     col.flush()
 

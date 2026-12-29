@@ -158,7 +158,7 @@ grpc = ["grpcio>=1.50", "protobuf>=4.21"]
 | pymilvus | Milvus RPC | engine API | Notes |
 |---|---|---|---|
 | `flush(collection)` | `Flush` | `col.flush()` | Direct mapping |
-| `compact(collection)` | `ManualCompaction` | `col.compact()` | Engine adds a manual compact trigger method |
+| `compact(collection)` | `ManualCompaction` | `col.compact()` | Synchronously flush and reclaim deleted rows before returning success |
 | `list_databases()` | `ListDatabases` | Stub returns `["default"]` | MilvusLite has no multi-database instances |
 | `using_database(name)` | `UseDatabase` | Only accepts "default", returns error otherwise | Trivial |
 | User / Role / Privilege | `CreateCredential`, etc. | Embedded mode has no RBAC | Always returns OK with empty results (so pymilvus won't crash) |

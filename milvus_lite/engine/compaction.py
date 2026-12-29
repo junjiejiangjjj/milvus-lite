@@ -40,15 +40,18 @@ import os
 import sys
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from milvus_lite.constants import (
     COMPACTION_BUCKET_BOUNDARIES,
+    COMPACTION_DELETE_RATIO,
     COMPACTION_MIN_FILES_PER_BUCKET,
     MAX_DATA_FILES,
     MAX_SEGMENT_ROWS,
 )
+from milvus_lite.index.files import parse_index_sidecar_name
 from milvus_lite.schema.arrow_builder import (
     build_data_schema,
     get_primary_field,
@@ -65,6 +68,7 @@ if TYPE_CHECKING:
     from milvus_lite.schema.types import CollectionSchema
     from milvus_lite.storage.delta_index import DeltaIndex
     from milvus_lite.storage.manifest import Manifest
+    from milvus_lite.storage.segment import Segment
 
 logger = logging.getLogger(__name__)
 
@@ -90,34 +94,46 @@ class CompactionManager:
         manifest: "Manifest",
         delta_index: "DeltaIndex",
     ) -> bool:
-        """Check if *partition* needs compaction; if so, run it.
-
-        Returns True if a compaction was actually performed.
-        """
-        files = manifest.get_data_files(partition)
-        if len(files) < COMPACTION_MIN_FILES_PER_BUCKET:
+        """Standalone merge. Collection defers GC until its cache is refreshed."""
+        target = self.merge_target(partition, manifest)
+        if not target:
             return False
-
         partition_dir = os.path.join(self._data_dir, "partitions", partition)
-        buckets = self._bucket_files(partition_dir, files)
-        target = self._select_target(buckets, len(files), partition_dir)
-        if target is None:
-            return False
-
-        logger.info(
-            "compaction: partition=%s, merging %d files",
-            partition, len(target),
-        )
         self._compact_files(partition, partition_dir, target, manifest, delta_index)
-
-        # Tombstone GC: safe under concurrent reads because all read
-        # paths call DeltaIndex.snapshot() at the start of a request
-        # (see Collection.get/search/query/num_entities). gc_below
-        # mutates the live DeltaIndex; in-flight readers still hold
-        # their own frozen dict copies so they correctly filter
-        # deleted rows from the segment snapshots they're iterating.
         self._gc_tombstones(manifest, delta_index)
         return True
+
+    def merge_target(self, partition: str, manifest: "Manifest") -> Optional[List[str]]:
+        files = manifest.get_data_files(partition)
+        if len(files) < COMPACTION_MIN_FILES_PER_BUCKET:
+            return None
+        root = os.path.join(self._data_dir, "partitions", partition)
+        return self._select_target(self._bucket_files(root, files), len(files), root)
+
+    @staticmethod
+    def surviving_rows(
+        segment: "Segment", deletes: dict, *, force: bool,
+    ) -> Optional[pa.Table]:
+        """None skips this segment. An empty table retires it without a write."""
+        n = segment.num_rows
+        threshold = 1 if force else n * COMPACTION_DELETE_RATIO
+        unique = len(segment.pk_to_row) == n
+        if unique and len(deletes) < threshold:
+            return None
+        keep = np.ones(n, dtype=bool)
+        if unique and len(deletes) < n:
+            for pk, seq in deletes.items():
+                i = segment.find_row(pk)
+                if i is not None and seq > int(segment.seqs[i]):
+                    keep[i] = False
+        else:
+            for i, pk in enumerate(segment.pks):
+                if deletes.get(pk, -1) > int(segment.seqs[i]):
+                    keep[i] = False
+        live = np.count_nonzero(keep)
+        if n - live < threshold:
+            return None
+        return segment.table.filter(pa.array(keep)) if live else segment.table.slice(0, 0)
 
     # ── bucketing + selection ───────────────────────────────────
 
@@ -237,6 +253,22 @@ class CompactionManager:
         # 3. Filter rows that have a tombstone with strictly larger seq.
         filtered = self._filter_deleted(deduped, delta_index)
 
+        new_rels = self.replace_files(partition, files_to_compact, filtered, manifest)
+        elapsed = _time.monotonic() - t0
+        output_rows = filtered.num_rows
+        logger.info(
+            "compaction: partition=%s done in %.2fs — "
+            "%d input files (%d rows) → %d output files (%d rows, %d removed)",
+            partition, elapsed,
+            len(files_to_compact), input_rows,
+            len(new_rels), output_rows, input_rows - output_rows,
+        )
+
+    def replace_files(
+        self, partition: str, files_to_compact: List[str],
+        filtered: pa.Table, manifest: "Manifest",
+    ) -> List[str]:
+        partition_dir = os.path.join(self._data_dir, "partitions", partition)
         # 4. Write merged file(s). If the live-row count exceeds
         # MAX_SEGMENT_ROWS (after dedup + tombstone filtering), split
         # into multiple segments under the cap. The split is in seq
@@ -270,10 +302,17 @@ class CompactionManager:
                 new_rels.append(rel)
 
         # 5. Atomic manifest update.
+        version = manifest.version
         manifest.remove_data_files(partition, files_to_compact)
         for rel in new_rels:
             manifest.add_data_file(partition, rel)
-        manifest.save()
+        try:
+            manifest.save()
+        finally:
+            if manifest.version == version:
+                manifest.remove_data_files(partition, new_rels)
+                for rel in files_to_compact:
+                    manifest.add_data_file(partition, rel)
 
         # 6. Delete old files from disk unless pinned by a snapshot. Past
         #    this point a crash leaves orphan files, which recovery handles.
@@ -291,15 +330,7 @@ class CompactionManager:
                 except OSError as e:
                     logger.warning("compaction: failed to remove %s: %s", abs_path, e)
 
-        elapsed = _time.monotonic() - t0
-        output_rows = filtered.num_rows
-        logger.info(
-            "compaction: partition=%s done in %.2fs — "
-            "%d input files (%d rows) → %d output files (%d rows, %d removed)",
-            partition, elapsed,
-            len(files_to_compact), input_rows,
-            len(new_rels), output_rows, input_rows - output_rows,
-        )
+        return new_rels
 
     _MAX_SEQ_BUMP_ATTEMPTS = 10_000
 
@@ -324,13 +355,20 @@ class CompactionManager:
         pathological directory state).
         """
         rel_dir = "data"
+        # A failed GC can leave indexes after the source parquet is gone.
+        # Reusing that stem would attach the old row offsets to new data.
+        index_dir = os.path.join(partition_dir, "indexes")
+        indexed = {
+            sidecar.source_stem for entry in os.listdir(index_dir)
+            if (sidecar := parse_index_sidecar_name(entry)) is not None
+        } if os.path.isdir(index_dir) else set()
         candidate_max = seq_max
         for _ in range(CompactionManager._MAX_SEQ_BUMP_ATTEMPTS):
             filename = DATA_FILE_TEMPLATE.format(
                 min=seq_min, max=candidate_max, w=SEQ_FORMAT_WIDTH
             )
             abs_path = os.path.join(partition_dir, rel_dir, filename)
-            if not os.path.exists(abs_path):
+            if os.path.splitext(filename)[0] not in indexed and not os.path.exists(abs_path):
                 return seq_min, candidate_max
             candidate_max += 1
         raise RuntimeError(
@@ -402,8 +440,8 @@ class CompactionManager:
         Returns number of in-memory tombstone entries removed.
         """
         global_min = self._global_min_active_data_seq(manifest)
-        removed = delta_index.gc_below(global_min)
         delta_files_removed = self._gc_delta_files(manifest, global_min)
+        removed = delta_index.gc_below(global_min)
 
         if removed > 0 or delta_files_removed:
             logger.info(
@@ -457,9 +495,17 @@ class CompactionManager:
             return False
 
         # Persist removal in manifest BEFORE deleting physical files.
+        version = manifest.version
         for partition, files in gc_plan:
             manifest.remove_delta_files(partition, files)
-        manifest.save()
+        try:
+            manifest.save()
+        finally:
+            if manifest.version == version:
+                # A retry must still be able to find the uncommitted files.
+                for partition, files in gc_plan:
+                    for rel in files:
+                        manifest.add_delta_file(partition, rel)
 
         # Now safe to delete files from disk. Failures are logged but
         # non-fatal — orphan files are cleaned by recovery.
