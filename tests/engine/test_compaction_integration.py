@@ -314,3 +314,549 @@ def test_long_run_search_consistency(tmp_path, schema, monkeypatch):
     expected_ids = [f"doc_{live_idx[i]:05d}" for i in expected_top]
     assert actual_ids == expected_ids
     col.close()
+
+
+def test_delete_reclamation_threshold_and_insert_only_flush(tmp_path, schema, monkeypatch):
+    import pyarrow.parquet as pq
+
+    col = Collection("c", str(tmp_path / "d"), schema)
+    try:
+        col.insert([_rec(i) for i in range(8)])
+        col.flush()
+        col._wait_for_bg()
+        old = next(iter(col._segment_cache.values())).file_path
+        col.delete([_rec(1)["id"]])
+        col.flush()
+        col._wait_for_bg()
+        assert pq.ParquetFile(old).metadata.num_rows == 8
+
+        calls = []
+        original = col._compaction_mgr.surviving_rows
+
+        def track(segment, deletes, *, force):
+            calls.append(segment.file_path)
+            return original(segment, deletes, force=force)
+
+        monkeypatch.setattr(col._compaction_mgr, "surviving_rows", track)
+        col.insert([_rec(8)])
+        col.flush()
+        col._wait_for_bg()
+        assert not calls
+
+        # The previous flush retained 1/8 deleted rows. A second distinct
+        # delete reaches 25% at the next flush.
+        col.delete([_rec(2)["id"]])
+        col.flush()
+        col._wait_for_bg()
+        assert old in calls
+        assert not os.path.exists(old)
+        assert sorted(seg.num_rows for seg in col._segment_cache.values()) == [1, 6]
+        assert sum(pq.ParquetFile(seg.file_path).metadata.num_rows
+                   for seg in col._segment_cache.values()) == 7
+    finally:
+        col.close()
+
+
+def test_compact_preserves_newer_pk_and_reopens(tmp_path, schema):
+    path = str(tmp_path / "d")
+    col = Collection("c", path, schema)
+    try:
+        col.insert([_rec(i) for i in range(10)])
+        col.flush()
+        col.delete([_rec(2)["id"]])
+        col.flush()
+        col.insert([dict(_rec(2), title="new")])
+        col.compact()
+        assert sum(seg.num_rows for seg in col._segment_cache.values()) == 10
+    finally:
+        col.close()
+    reopened = Collection("c", path, schema)
+    try:
+        assert reopened.get([_rec(2)["id"]])[0]["title"] == "new"
+        assert reopened.num_entities == 10
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("reopen", [True, False])
+def test_drop_deleted_segment_before_delta_gc_failure(tmp_path, schema, monkeypatch, reopen):
+    col = Collection("c", str(tmp_path / "d"), schema)
+    try:
+        col.insert([_rec(0)])
+        col.flush()
+        col._wait_for_bg()
+        old = next(iter(col._segment_cache.values())).file_path
+        col.delete([_rec(0)["id"]])
+
+        save = col._manifest.save
+
+        def fail_gc_commit():
+            if not col._manifest.get_delta_files(DEFAULT_PARTITION):
+                raise OSError("delta cleanup failed")
+            save()
+
+        def unexpected_io(*args, **kwargs):
+            pytest.fail("fully deleted segments need no parquet read or rewrite")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(col._manifest, "save", fail_gc_commit)
+            patch.setattr("milvus_lite.engine.compaction.read_data_file", unexpected_io)
+            patch.setattr("milvus_lite.engine.compaction.write_data_file", unexpected_io)
+            with pytest.raises(OSError, match="delta cleanup failed"):
+                col.compact()
+        assert not os.path.exists(old)
+        assert not col._segment_cache
+        assert col.get([_rec(0)["id"]]) == []
+        [delta] = col._manifest.get_delta_files(DEFAULT_PARTITION)
+        if reopen:
+            col.close()
+            col = Collection("c", str(tmp_path / "d"), schema)
+        else:
+            col.insert([_rec(1)])
+            col.flush()
+        col._wait_for_bg()
+        assert col.num_entities == (0 if reopen else 1)
+        assert not os.path.exists(os.path.join(col.data_dir, "partitions", DEFAULT_PARTITION, delta))
+        assert not len(col._delta_index)
+        assert not col._manifest.get_delta_files(DEFAULT_PARTITION)
+    finally:
+        col.close()
+
+
+def test_reopen_reclaims_full_and_partial_segments(tmp_path, schema, monkeypatch):
+    path = str(tmp_path / "d")
+    col = Collection("c", path, schema)
+    col.create_partition("other")
+    col.insert([_rec(i) for i in range(4)])
+    col.insert([_rec(5)], partition_name="other")
+    col.flush()
+    col._wait_for_bg()
+    monkeypatch.setattr(col, "_schedule_bg_maintenance", lambda: None)
+    col.delete([_rec(0)["id"], _rec(5)["id"]])
+    col.close()
+
+    reopened = Collection("c", path, schema)
+    try:
+        reopened._wait_for_bg()
+        assert reopened._manifest.get_data_files("other") == []
+        [segment] = reopened._segment_cache.values()
+        assert segment.num_rows == 3
+        assert reopened.num_entities == 3
+    finally:
+        reopened.close()
+
+
+def test_failed_reclaim_commit_can_retry(tmp_path, schema, monkeypatch):
+    col = Collection("c", str(tmp_path / "d"), schema)
+    try:
+        col.insert([_rec(i) for i in range(8)])
+        col.flush()
+        col.delete([_rec(1)["id"]])
+        col.flush()
+        col._wait_for_bg()
+        old = col._manifest.get_data_files(DEFAULT_PARTITION)
+
+        def fail_save():
+            raise OSError("manifest save failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(col._manifest, "save", fail_save)
+            with pytest.raises(OSError, match="manifest save failed"):
+                col.compact()
+        assert col._manifest.get_data_files(DEFAULT_PARTITION) == old
+        assert col.get([_rec(1)["id"]]) == []
+        col.compact()
+        [segment] = col._segment_cache.values()
+        assert segment.num_rows == 7
+    finally:
+        col.close()
+
+
+def test_concurrent_flush_during_delete_planning(tmp_path, schema, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    col = Collection("c", str(tmp_path / "d"), schema)
+    started, resume = Event(), Event()
+    try:
+        col.insert([_rec(i) for i in range(8)])
+        col.flush()
+        col._wait_for_bg()
+        original = col._compaction_mgr.surviving_rows
+
+        def pause(segment, deletes, *, force):
+            started.set()
+            resume.wait()
+            return original(segment, deletes, force=force)
+
+        monkeypatch.setattr(col._compaction_mgr, "surviving_rows", pause)
+        col.delete([_rec(0)["id"], _rec(1)["id"]])
+        col.flush()
+        assert started.wait(5)
+
+        def read_and_delete():
+            assert not col.get([_rec(0)["id"]])
+            col.delete([_rec(2)["id"], _rec(3)["id"]])
+            col.flush()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                pool.submit(read_and_delete).result(timeout=5)
+            finally:
+                resume.set()
+        col._wait_for_bg()
+        [segment] = col._segment_cache.values()
+        assert segment.pks == [_rec(i)["id"] for i in range(4, 8)]
+    finally:
+        resume.set()
+        col.close()
+
+
+def test_compact_rebuilds_loaded_indexes(tmp_path, schema):
+    col = Collection("c", str(tmp_path / "d"), schema)
+    try:
+        col.create_index("vec", {"index_type": "BRUTE_FORCE", "metric_type": "L2"})
+        col.create_index("title", {"index_type": "INVERTED"})
+        col.insert([_rec(i) for i in range(8)])
+        col.flush()
+        col.delete([_rec(2)["id"]])
+        col.compact()
+        [segment] = col._segment_cache.values()
+        assert "vec" in segment.indexes
+        assert "title" in segment.scalar_indexes
+        assert col.query("title == 't2'") == []
+        assert col.query("title == 't3'")[0]["id"] == _rec(3)["id"]
+    finally:
+        col.close()
+
+
+def test_reclaim_does_not_reuse_stale_index_after_gc_error(tmp_path, schema, monkeypatch):
+    col = Collection("c", str(tmp_path / "d"), schema)
+    try:
+        col.create_index("title", {"index_type": "INVERTED"})
+        col.insert([_rec(i) for i in range(10)])
+        col.flush()
+        col._wait_for_bg()
+        col.delete([_rec(2)["id"]])
+
+        def fail_gc(*args):
+            raise OSError("injected GC error")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(col._compaction_mgr, "_gc_delta_files", fail_gc)
+            with pytest.raises(OSError, match="injected GC error"):
+                col.compact()
+        # Both rewrites preserve the original min and max sequence numbers.
+        col.delete([_rec(4)["id"]])
+        col.compact()
+        assert col.query("title == 't4'") == []
+        assert col.query("title == 't5'")[0]["id"] == _rec(5)["id"]
+    finally:
+        col.close()
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_reclaim_uses_only_target_partition_deletes(tmp_path, schema, manual):
+    path = str(tmp_path / "d")
+    col = Collection("c", path, schema)
+    try:
+        col.create_partition("p")
+        col.insert([_rec(i) for i in range(4)])
+        col.insert([_rec(4)], partition_name="p")
+        col.flush()
+        col._wait_for_bg()
+        # Only key 4 belongs to p. The default file also has a legitimate
+        # delete, so checking only for the existence of delta files is unsafe.
+        col.delete([_rec(0)["id"], _rec(4)["id"]], partition_name="p")
+        col.delete([_rec(1)["id"]], partition_name=DEFAULT_PARTITION)
+        if manual:
+            col.compact()
+        else:
+            col.flush()
+            col._wait_for_bg()
+        assert not col._manifest.get_data_files("p")
+        col.drop_partition("p")
+        col.compact()
+        [seg] = col._segment_cache.values()
+        assert seg.pks == [_rec(i)["id"] for i in (0, 2, 3)]
+    finally:
+        col.close()
+    reopened = Collection("c", path, schema)
+    try:
+        assert reopened.get([_rec(0)["id"]]) == [_rec(0)]
+    finally:
+        reopened.close()
+
+
+def test_size_merge_filters_older_version_in_another_partition(tmp_path, schema):
+    path = str(tmp_path / "d")
+    col = Collection("c", path, schema)
+    try:
+        col.create_partition("p")
+        for i in range(COMPACTION_MIN_FILES_PER_BUCKET - 1):
+            col.insert([_rec(i)])
+            col.flush()
+        col.insert([dict(_rec(0), title="new")], partition_name="p")
+        col.flush()
+        col._wait_for_bg()
+        col.delete([_rec(0)["id"]], partition_name="p")
+        col.insert([_rec(99)])  # Trigger the default partition's size merge.
+        col.flush()
+        col._wait_for_bg()
+        assert len(col._manifest.get_data_files(DEFAULT_PARTITION)) == 1
+        col.drop_partition("p")
+    finally:
+        col.close()
+
+    reopened = Collection("c", path, schema)
+    try:
+        assert reopened.get([_rec(0)["id"]]) == []
+    finally:
+        reopened.close()
+
+
+def test_insert_only_flush_skips_partition_delta_reads(tmp_path, schema, monkeypatch):
+    import milvus_lite.storage.delta_index as delta_index
+
+    col = Collection("c", str(tmp_path / "d"), schema)
+    try:
+        col.create_partition("p")
+        # One large file plus three small files cannot merge by size.
+        col.insert([dict(_rec(0), title=os.urandom(600_000).hex())])
+        col.delete(["missing"])
+        col.flush()
+        col._wait_for_bg()
+        reads = []
+        original = delta_index.read_delta_file
+
+        def track(path):
+            reads.append(path)
+            return original(path)
+
+        monkeypatch.setattr(delta_index, "read_delta_file", track)
+        for i in range(1, COMPACTION_MIN_FILES_PER_BUCKET):
+            col.insert([_rec(i)])
+            col.flush()
+            col._wait_for_bg()
+        assert len(col._segment_cache) == COMPACTION_MIN_FILES_PER_BUCKET
+        assert not reads
+    finally:
+        col.close()
+
+
+def test_wrong_partition_delete_survives_rewrite_then_size_merge(tmp_path, schema):
+    path = str(tmp_path / "d")
+    col = Collection("c", path, schema)
+    try:
+        col.create_partition("p")
+        for i in range(3):
+            col.insert([_rec(i)])
+            col.flush()
+        # Removing the large row moves this file into the three small files' bucket.
+        col.insert([dict(_rec(4), title=os.urandom(600_000).hex()), _rec(5)])
+        col.flush()
+        col._wait_for_bg()
+        col.delete([_rec(0)["id"]], partition_name="p")
+        col.delete([_rec(4)["id"]], partition_name=DEFAULT_PARTITION)
+        col.flush()
+        col._wait_for_bg()
+        assert len(col._manifest.get_data_files(DEFAULT_PARTITION)) == 4
+        col.insert([_rec(6)], partition_name="p")
+        col.flush()
+        col._wait_for_bg()
+        assert len(col._manifest.get_data_files(DEFAULT_PARTITION)) == 1
+        col.drop_partition("p")
+    finally:
+        col.close()
+    reopened = Collection("c", path, schema)
+    try:
+        assert reopened.get([_rec(0)["id"], _rec(4)["id"]]) == [_rec(0)]
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_reclaim_keeps_cross_partition_delete_effective(tmp_path, schema, manual):
+    path = str(tmp_path / "d")
+    col = Collection("c", path, schema)
+    key = _rec(0)["id"]
+    try:
+        col.create_partition("p")
+        col.insert([_rec(i) for i in range(10)])
+        col.flush()
+        col.insert([dict(_rec(0), title="new")], partition_name="p")
+        col.flush()
+        col._wait_for_bg()
+        col.delete([key], partition_name="p")
+        col.flush()
+        col._wait_for_bg()
+        assert not col._manifest.get_data_files("p")
+        if manual:
+            col.compact()
+        else:
+            for i in range(10, 13):
+                col.insert([_rec(i)])
+                col.flush()
+            col._wait_for_bg()
+        assert all(key not in seg.pk_to_row for seg in col._segment_cache.values())
+        col.drop_partition("p")
+    finally:
+        col.close()
+    reopened = Collection("c", path, schema)
+    try:
+        assert reopened.get([key]) == []
+    finally:
+        reopened.close()
+
+
+def test_unrelated_merge_skips_partition_delta_reads(tmp_path, schema):
+    from unittest.mock import patch
+    from milvus_lite.storage import delta_index
+
+    col = Collection("c", str(tmp_path / "d"), schema)
+    try:
+        col.create_partition("p")
+        col.insert([_rec(i) for i in range(10)])
+        col.flush()
+        col.delete([_rec(1)["id"]], partition_name=DEFAULT_PARTITION)
+        col.flush()
+        col._wait_for_bg()
+        with patch.object(delta_index, "read_delta_file", wraps=delta_index.read_delta_file) as read:
+            for i in range(COMPACTION_MIN_FILES_PER_BUCKET):
+                col.insert([_rec(100 + i)], partition_name="p")
+                col.flush()
+            col._wait_for_bg()
+            assert len(col._manifest.get_data_files("p")) == 1
+            read.assert_not_called()
+    finally:
+        col.close()
+
+
+def test_partial_retire_failure_refreshes_cache_before_retry(tmp_path, schema, monkeypatch):
+    path = str(tmp_path / "d")
+    col = Collection("c", path, schema)
+    key = _rec(0)["id"]
+    try:
+        col.create_partition("p")
+        for i in (1, 3):
+            col.insert([_rec(0), _rec(i), _rec(i + 1)])
+            col.flush()
+            col._wait_for_bg()
+        col.insert([_rec(0)], partition_name="p")
+        col.flush()
+        col._wait_for_bg()
+        col.delete([key], partition_name="p")
+
+        original_save = col._manifest.save
+        calls = 0
+
+        def fail_second_rewrite():
+            nonlocal calls
+            calls += 1
+            # 1: flush delta, 2: first retire rewrite, 3: second retire rewrite.
+            if calls == 3:
+                raise OSError("second retire manifest save failed")
+            original_save()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(col._manifest, "save", fail_second_rewrite)
+            with pytest.raises(OSError, match="second retire manifest save failed"):
+                col.compact()
+
+        col.compact()
+        assert col.num_entities == 4
+        assert sorted(r["id"] for r in col.query()) == [_rec(i)["id"] for i in range(1, 5)]
+    finally:
+        col.close()
+
+    reopened = Collection("c", path, schema)
+    try:
+        assert reopened.num_entities == 4
+        assert sorted(r["id"] for r in reopened.query()) == [_rec(i)["id"] for i in range(1, 5)]
+    finally:
+        reopened.close()
+
+
+def test_partial_reclaim_failure_refreshes_cache_before_retry(tmp_path, schema, monkeypatch):
+    path = str(tmp_path / "d")
+    col = Collection("c", path, schema)
+    try:
+        col.insert([_rec(0), _rec(1), _rec(2)])
+        col.flush()
+        col._wait_for_bg()
+        col.insert([_rec(3), _rec(4), _rec(5)])
+        col.flush()
+        col._wait_for_bg()
+        col.delete([_rec(0)["id"], _rec(3)["id"]])
+
+        original_save = col._manifest.save
+        calls = 0
+
+        def fail_second_segment():
+            nonlocal calls
+            calls += 1
+            # 1: flush delta, 2: first segment rewrite, 3: second segment rewrite.
+            if calls == 3:
+                raise OSError("second segment manifest save failed")
+            original_save()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(col._manifest, "save", fail_second_segment)
+            with pytest.raises(OSError, match="second segment manifest save failed"):
+                col.compact()
+
+        col.compact()
+        assert col.num_entities == 4
+        assert sorted(r["id"] for r in col.query()) == [_rec(i)["id"] for i in (1, 2, 4, 5)]
+    finally:
+        col.close()
+
+    reopened = Collection("c", path, schema)
+    try:
+        assert reopened.num_entities == 4
+        assert sorted(r["id"] for r in reopened.query()) == [_rec(i)["id"] for i in (1, 2, 4, 5)]
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("retire", [False, True], ids=["reclaim", "retire"])
+def test_retry_after_manifest_directory_fsync_failure(tmp_path, schema, monkeypatch, retire):
+    path = str(tmp_path / "d")
+    col = Collection("c", path, schema)
+    expected = [_rec(i)["id"] for i in range(1, 9 if retire else 5)]
+
+    def fail_fsync(directory):
+        raise OSError("manifest directory fsync failed")
+
+    try:
+        col.insert([_rec(i) for i in range(5)])
+        col.flush()
+        col._wait_for_bg()
+        if retire:
+            # Keep the owner below the background reclaim threshold so manual
+            # compaction first retires its older copy in the default partition.
+            col.create_partition("p")
+            col.insert([_rec(i) for i in (0, 5, 6, 7, 8)], partition_name="p")
+            col.flush()
+            col._wait_for_bg()
+        col.delete([_rec(0)["id"]], partition_name="p" if retire else None)
+        col.flush()
+        col._wait_for_bg()
+
+        with monkeypatch.context() as patch:
+            patch.setattr("milvus_lite.storage.manifest.fsync_directory", fail_fsync)
+            with pytest.raises(OSError, match="manifest directory fsync failed"):
+                col.compact()
+
+        col.compact()
+        assert col.num_entities == len(expected)
+        assert sorted(r["id"] for r in col.query()) == expected
+    finally:
+        col.close()
+
+    reopened = Collection("c", path, schema)
+    try:
+        assert reopened.num_entities == len(expected)
+        assert sorted(r["id"] for r in reopened.query()) == expected
+    finally:
+        reopened.close()

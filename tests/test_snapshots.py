@@ -452,3 +452,18 @@ def test_restore_snapshot_rejects_unsafe_metadata_paths(tmp_path, schema):
         assert not db.has_collection("docs_restored")
     finally:
         db.close()
+
+
+def test_manual_compact_retains_snapshot_after_full_delete(tmp_path, schema):
+    db = MilvusLite(str(tmp_path / "db"))
+    try:
+        col = db.create_collection("docs", schema)
+        col.insert([_record(1)])
+        db.create_snapshot("docs", "before_delete")
+        col.delete(["doc_0001"])
+        col.compact()
+        assert not col._segment_cache
+        restored = db.restore_snapshot("docs", "before_delete", "restored")
+        assert restored.get(["doc_0001"]) == [_record(1)]
+    finally:
+        db.close()

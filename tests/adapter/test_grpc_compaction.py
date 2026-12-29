@@ -1,4 +1,4 @@
-"""gRPC coverage for the manual-compaction compatibility shim."""
+"""gRPC coverage for the synchronous manual compaction."""
 
 from pymilvus import DataType, MilvusClient
 
@@ -65,3 +65,23 @@ def test_compact_preserves_logical_rows_and_search(milvus_client):
     )
     assert hits[0][0]["id"] == 2
     assert hits[0][0]["entity"]["value"] == 200
+
+
+def test_compact_rewrites_sparse_deletes_before_rpc_returns(milvus_client, grpc_server):
+    import os
+
+    _, db = grpc_server
+    name = "compact_sparse_delete"
+    _create(milvus_client, name)
+    milvus_client.insert(name, [
+        {"id": i, "vec": [1., 0., 0., 0.], "value": i} for i in range(10)
+    ])
+    milvus_client.flush(name)
+    col = db.get_collection(name)
+    old = next(iter(col._segment_cache.values())).file_path
+    milvus_client.delete(name, ids=[3])
+    milvus_client.compact(name)
+    assert not os.path.exists(old)
+    [segment] = col._segment_cache.values()
+    assert segment.num_rows == 9
+    assert 3 not in segment.pk_to_row

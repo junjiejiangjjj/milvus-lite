@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 from milvus_lite.constants import (
     ALL_PARTITIONS,
+    COMPACTION_DELETE_RATIO,
     DEFAULT_NUM_PARTITIONS,
     DEFAULT_PARTITION,
     FILTER_CACHE_SIZE,
@@ -88,6 +89,7 @@ from milvus_lite.search.assembler import assemble_candidates, segment_pk_page
 from milvus_lite.search.distance import SUPPORTED_METRICS
 from milvus_lite.search.executor import execute_search
 from milvus_lite.search.executor_indexed import execute_search_with_index
+from milvus_lite.storage.delta_index import DeltaIndex
 from milvus_lite.storage.manifest import Manifest
 from milvus_lite.storage.memtable import MemTable
 from milvus_lite.storage.segment import Segment
@@ -277,6 +279,8 @@ class Collection:
 
         # ── 5. compaction manager ───────────────────────────────
         self._compaction_mgr = CompactionManager(data_dir, schema)
+        self._check_deletes = True  # Inspect persisted tombstones on open.
+        self._partitioned_deletes = len(self._manifest.list_partitions()) > 1
 
         # upsert calls insert, and close calls flush. Take this lock before
         # _maintenance_lock. Readers and background workers never acquire it.
@@ -1500,6 +1504,15 @@ class Collection:
             return
         self._trigger_flush()
 
+    @_serialized_write
+    def compact(self) -> None:
+        """Flush pending writes and synchronously reclaim even sparse deletes."""
+        self._wait_for_bg()
+        if self._memtable.size():
+            self._trigger_flush(schedule_bg=False)
+        self._run_compaction(force=True)
+        self._ensure_loaded_segments_indexed()
+
     # ── partition CRUD (Phase 9.1) ──────────────────────────────
 
     @_serialized_write
@@ -2029,7 +2042,7 @@ class Collection:
             or self._recovered_wal_bytes + self._wal.size_bytes >= WAL_SIZE_LIMIT
         )
 
-    def _trigger_flush(self) -> None:
+    def _trigger_flush(self, *, schedule_bg: bool = True) -> None:
         """Flush pipeline — synchronous up to data persistence, then
         compaction + index build are offloaded to the background worker.
 
@@ -2066,6 +2079,12 @@ class Collection:
         # (even for small newly-flushed segments) is deferred to the bg
         # worker so insert latency is bounded by parquet/manifest IO only.
         with self._maintenance_lock:
+            # Check before execute_flush closes the WAL. Replayed deletes
+            # may be in an earlier WAL rather than this writer's delta file.
+            if frozen_wal.delta_path or self._recovered_wal_bytes:
+                self._check_deletes = True
+                # Dropping a partition does not remove its in-memory tombstones.
+                self._partitioned_deletes |= len(self._manifest.list_partitions()) > 1
             version = self._manifest.version
             try:
                 execute_flush(
@@ -2090,7 +2109,8 @@ class Collection:
                     self._refresh_segment_cache()
 
         # ── Steps 5-7: async compaction + index build
-        self._schedule_bg_maintenance()
+        if schedule_bg:
+            self._schedule_bg_maintenance()
 
     def _schedule_bg_maintenance(self) -> None:
         """Submit compaction + post-compaction index build to bg worker.
@@ -2118,25 +2138,153 @@ class Collection:
             fut = self._bg_executor.submit(lambda: None)
         fut.result(timeout=timeout)
 
-    def _bg_compact_and_index(self) -> None:
-        """Background worker body. Serialized by the single-worker pool.
+    def _compaction_delta(
+        self, targets: Dict[str, List[str]], *, check: bool, force: bool,
+    ) -> DeltaIndex:
+        """Validate scoped deletes and retire older copies before their owner."""
+        delta = DeltaIndex(self._pk_name)
+        deletes = self._delta_index.snapshot
+        if not check:
+            # An insert-only merge needs no history for unrelated keys.
+            candidates = set()
+            for part, files in targets.items():
+                for rel in files:
+                    seg = self._segment_cache[(part, rel)]
+                    candidates.update(seg.pk_to_row.keys() & deletes.keys())
+            if not candidates:
+                return delta
+            deletes = {pk: deletes[pk] for pk in candidates}
 
-        Lock scope is tight: compaction (manifest mutation + cache swap)
-        holds the lock, then releases it during the slow index-build
-        step. This keeps concurrent user-thread flushes short-blocked
-        even when HNSW/HNSW_SQ builds take minutes.
-        """
+        latest = {}
+        older = {}
+        for key, seg in self._segment_cache.items():
+            for pk in seg.pk_to_row.keys() & deletes.keys():
+                seq = int(seg.seqs[seg.pk_to_row[pk]])
+                if seq >= deletes[pk]:
+                    continue
+                previous = latest.get(pk)
+                if previous is None or seq > previous[0]:
+                    latest[pk] = (seq, key)
+                if previous is not None:
+                    older.setdefault(pk, []).append(previous[1] if seq > previous[0] else key)
+
+        by_partition = {}
+        for pk, (_, (part, _)) in latest.items():
+            by_partition.setdefault(part, []).append(pk)
+        for part, rows in by_partition.items():
+            root = os.path.join(self._data_dir, "partitions", part)
+            paths = [os.path.join(root, f) for f in self._manifest.get_delta_files(part)]
+            local = DeltaIndex.rebuild_from(self._pk_name, {part: paths}).snapshot
+            keys = [pk for pk in rows if local.get(pk, -1) > latest[pk][0]]
+            if keys:
+                delta.add_table(pa.table({self._pk_name: keys, "_seq": [local[k] for k in keys]}))
+
+        # Once the owner disappears, a later pass cannot distinguish this
+        # scoped delete from a miss. Keep the owner until older copies are gone.
+        retire = {}
+        eligible = {}
+        for pk, copies in older.items():
+            seq, owner = latest[pk]
+            part, rel = owner
+            if not delta.is_deleted(pk, seq):
+                continue
+            if owner not in eligible:
+                seg = self._segment_cache[owner]
+                eligible[owner] = rel in targets.get(part, ()) or (check and (
+                    force or sum(delta.is_deleted(k, int(seg.seqs[i]))
+                                 for i, k in enumerate(seg.pks))
+                    >= seg.num_rows * COMPACTION_DELETE_RATIO
+                ))
+            if eligible[owner]:
+                for key in copies:
+                    if key[0] != part:
+                        retire.setdefault(key, {})[pk] = seq
+        # The manifest version advances before directory fsync can fail.
+        version = self._manifest.version
         try:
-            # Phase A: compaction (manifest + cache mutation) — under lock.
-            with self._maintenance_lock:
-                if self._manifest.needs_recovery:
-                    return
-                for partition in self._manifest.list_partitions():
-                    self._compaction_mgr.maybe_compact(
-                        partition, self._manifest, self._delta_index
-                    )
+            for (part, rel), keys in retire.items():
+                seg = self._segment_cache[(part, rel)]
+                live = self._compaction_mgr.surviving_rows(seg, keys, force=True)
+                outputs = self._compaction_mgr.replace_files(part, [rel], live, self._manifest)
+                if rel in targets.get(part, ()):
+                    targets[part].remove(rel)
+                    targets[part].extend(outputs)
+        finally:
+            if self._manifest.version != version:
                 self._refresh_segment_cache()
-                self._cleanup_orphan_index_files()
+        return delta
+
+    def _run_compaction(self, *, force: bool) -> None:
+        """Called by the single worker or with the writer held and worker drained."""
+        mgr = self._compaction_mgr
+        with self._maintenance_lock:
+            self._manifest.check_writable()
+            check = force or self._check_deletes
+            targets = {
+                part: files for part in self._manifest.list_partitions()
+                if (files := mgr.merge_target(part, self._manifest))
+            }
+            delta = self._delta_index
+            if self._partitioned_deletes and len(delta) and (check or targets):
+                delta = self._compaction_delta(targets, check=check, force=force)
+            segments = list(self._segment_cache.items()) if check and len(delta) else []
+            deletes = delta.snapshot if segments else {}
+            version = self._manifest.version
+            try:
+                for part, files in targets.items():
+                    if not files:
+                        continue
+                    root = os.path.join(self._data_dir, "partitions", part)
+                    mgr._compact_files(part, root, files, self._manifest, delta)
+            finally:
+                if self._manifest.version != version:
+                    self._refresh_segment_cache()
+            self._check_deletes = False
+
+        changed = False
+        try:
+            while segments:
+                key, segment = segments.pop()
+                if key[0] in targets and key[1] in targets[key[0]]:
+                    continue
+                live = mgr.surviving_rows(segment, deletes, force=force)
+                if live is None:
+                    continue
+                with self._maintenance_lock:
+                    self._manifest.check_writable()
+                    if self._segment_cache.get(key) is not segment:
+                        continue  # Partition dropped while filtering.
+                    part, rel = key
+                    version = self._manifest.version
+                    try:
+                        mgr.replace_files(part, [rel], live, self._manifest)
+                    finally:
+                        changed |= self._manifest.version != version
+        except Exception:
+            with self._maintenance_lock:
+                if changed:
+                    self._refresh_segment_cache()
+                self._check_deletes = True
+            raise
+
+        with self._maintenance_lock:
+            self._manifest.check_writable()
+            # Readers must never combine retired segments with post-GC deletes.
+            if changed:
+                self._refresh_segment_cache()
+            # A previous pass may have retired the last segment before GC failed.
+            if targets or changed or (check and len(self._delta_index)):
+                try:
+                    mgr._gc_tombstones(self._manifest, self._delta_index)
+                except Exception:
+                    self._check_deletes = True  # Also retry failed manual GC.
+                    raise
+            self._cleanup_orphan_index_files()
+
+    def _bg_compact_and_index(self) -> None:
+        """Run maintenance, then build indexes outside the snapshot lock."""
+        try:
+            self._run_compaction(force=False)
 
             # Phase B: index build — outside the lock. build_or_load_index
             # operates on an immutable Segment and writes a dedicated sidecar
@@ -2150,6 +2298,8 @@ class Collection:
                     built, _time.monotonic() - t0,
                 )
         except Exception:
+            with self._maintenance_lock:
+                self._check_deletes = True
             logger.exception(
                 "background compaction/index build failed; will retry "
                 "on next flush"
